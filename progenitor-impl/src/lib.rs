@@ -317,7 +317,9 @@ impl Generator {
             .with_redact_sensitive_debug(settings.redact_sensitive_debug);
         type_settings
             .with_type_mod("types")
-            .with_struct_builder(settings.interface == InterfaceStyle::Builder)
+            .with_struct_builder(
+                settings.interface == InterfaceStyle::Builder || settings.non_exhaustive,
+            )
             .with_open_string_enums(settings.open_string_enums);
         settings.extra_derives.iter().for_each(|derive| {
             let _ = type_settings.with_derive(derive.clone());

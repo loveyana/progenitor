@@ -64,6 +64,7 @@ fn redact_only_sensitive_successes_and_handle_both_explicit_codes() {
             "Receipt(<redacted>)",
             "Secret(<redacted>)",
             "non_exhaustive",
+            "pub mod builder",
             "trait CoreRequestExecutor",
             "trait CoreHooks",
             "fn new_with_client_hooks_and_executor",
