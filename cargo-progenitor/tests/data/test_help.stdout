@@ -23,5 +23,31 @@ Options:
           Include client code rather than depending on progenitor-client [default: true] [possible values: true, false]
       --open-string-enums
           Preserve unknown string enum values (changes generated types and parsing)
+      --non-exhaustive
+          Mark model structs and enums as non-exhaustive
+      --redact-sensitive-debug
+          Redact sensitive model Debug output and response decode errors
+      --require-explicit-nullable
+          Reject missing required nullable properties while accepting explicit null
+      --injectable-hooks
+          Generate injectable request hooks and executor
+      --lib-name <LIB_NAME>
+          Generated library target name
+      --description <DESCRIPTION>
+          Package description
+      --repository <REPOSITORY>
+          Package repository URL
+      --keyword <KEYWORD>
+          Package keyword (repeatable)
+      --publish-registry <PUBLISH_REGISTRY>
+          Allowed publish registry (repeatable)
+      --rust-version <RUST_VERSION>
+          Package minimum Rust version
+      --readme <README>
+          Package readme path
+      --client-version <CLIENT_VERSION>
+          Version requirement for the external progenitor-client dependency
+      --serde-json-raw-value
+          Enable raw_value on the generated serde_json dependency
   -h, --help
           Print help

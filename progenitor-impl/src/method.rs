@@ -173,6 +173,7 @@ impl std::fmt::Display for BodyContentType {
 pub(crate) struct OperationResponse {
     pub status_code: OperationResponseStatus,
     pub typ: OperationResponseKind,
+    sensitive: bool,
     // TODO this isn't currently used because dropshot doesn't give us a
     // particularly useful message here.
     #[allow(dead_code)]
@@ -467,6 +468,7 @@ impl Generator {
                     // enum; the generated client method would check for the
                     // content type of the response just as it currently examines
                     // the status code.
+                    let mut sensitive = false;
                     let typ = if let Some(mt) = response.content.iter().find_map(|(x, v)| {
                         (x == "application/json" || x.starts_with("application/json;")).then_some(v)
                     }) {
@@ -474,6 +476,8 @@ impl Generator {
 
                         let typ = if let Some(schema) = &mt.schema {
                             let schema = schema.to_schema(self.settings.open_string_enums);
+                            sensitive = self.settings.redact_sensitive_debug
+                                && self.type_space.schema_is_sensitive(&schema);
                             let name = sanitize(
                                 &format!("{}-response", operation.operation_id.as_ref().unwrap(),),
                                 Case::Pascal,
@@ -512,6 +516,7 @@ impl Generator {
                     Ok(OperationResponse {
                         status_code,
                         typ,
+                        sensitive,
                         description,
                     })
                 })
@@ -525,6 +530,7 @@ impl Generator {
             responses.push(OperationResponse {
                 status_code: OperationResponseStatus::Range(2),
                 typ: OperationResponseKind::Raw,
+                sensitive: false,
                 description: None,
             });
         }
@@ -820,22 +826,20 @@ impl Generator {
                 OperationParameterKind::Header(required) => {
                     let hn = &param.api_name;
                     let hn_ident = format_ident!("{}", &param.name);
-                    let res = if *required {
-                        quote! {
-                            header_map.append(
-                                #hn,
-                                #hn_ident.to_string().try_into()?
-                            );
+                    let append = |value: TokenStream| {
+                        if self.settings.injectable_hooks && (hn.eq_ignore_ascii_case("x-jwt-token") || hn.eq_ignore_ascii_case("authorization")) {
+                            quote! {{
+                                let mut value: ::reqwest::header::HeaderValue = #value.to_string().try_into()?;
+                                value.set_sensitive(true);
+                                header_map.append(#hn, value);
+                            }}
+                        } else {
+                            quote! { header_map.append(#hn, #value.to_string().try_into()?); }
                         }
-                    } else {
-                        quote! {
-                            if let Some(value) = #hn_ident {
-                                header_map.append(
-                                    #hn,
-                                    value.to_string().try_into()?
-                                );
-                            }
-                        }
+                    };
+                    let res = if *required { append(quote! { #hn_ident }) } else {
+                        let insert = append(quote! { value });
+                        quote! { if let Some(value) = #hn_ident { #insert } }
                     };
                     Some(res)
                 }
@@ -945,6 +949,11 @@ impl Generator {
         let (success_response_items, response_type) =
             self.extract_responses(method, OperationResponseStatus::is_success_or_default);
 
+        // Equivalent status codes share an operation contract: an annotation on
+        // just one success schema must also protect the other success decoders.
+        let sensitive_success = success_response_items
+            .iter()
+            .any(|response| response.sensitive);
         let success_response_matches = success_response_items.iter().map(|response| {
             let pat = match &response.status_code {
                 OperationResponseStatus::Code(code) => quote! { #code },
@@ -955,9 +964,16 @@ impl Generator {
 
             let decode = match &response.typ {
                 OperationResponseKind::Type(_) => {
-                    quote! {
-                        ResponseValue::from_response(#response_ident).await
-                    }
+                    let redact = sensitive_success.then(|| quote! {
+                        .map_err(|error| match error {
+                            Error::InvalidResponsePayload(_, _) => Error::InvalidResponsePayload(
+                                ::bytes::Bytes::new(),
+                                <::serde_json::Error as ::serde::de::Error>::custom("invalid sensitive response"),
+                            ),
+                            other => other,
+                        })
+                    });
+                    quote! { ResponseValue::from_response(#response_ident).await #redact }
                 }
                 OperationResponseKind::None => {
                     quote! {

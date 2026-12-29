@@ -57,6 +57,45 @@ struct Args {
     /// Preserve unknown string enum values (changes generated types and parsing)
     #[clap(long)]
     open_string_enums: bool,
+    /// Mark model structs and enums as non-exhaustive
+    #[clap(long)]
+    non_exhaustive: bool,
+    /// Redact sensitive model Debug output and response decode errors
+    #[clap(long)]
+    redact_sensitive_debug: bool,
+    /// Reject missing required nullable properties while accepting explicit null
+    #[clap(long)]
+    require_explicit_nullable: bool,
+    /// Generate injectable request hooks and executor
+    #[clap(long)]
+    injectable_hooks: bool,
+    /// Generated library target name
+    #[clap(long)]
+    lib_name: Option<String>,
+    /// Package description
+    #[clap(long)]
+    description: Option<String>,
+    /// Package repository URL
+    #[clap(long)]
+    repository: Option<String>,
+    /// Package keyword (repeatable)
+    #[clap(long)]
+    keyword: Vec<String>,
+    /// Allowed publish registry (repeatable)
+    #[clap(long)]
+    publish_registry: Vec<String>,
+    /// Package minimum Rust version
+    #[clap(long)]
+    rust_version: Option<String>,
+    /// Package readme path
+    #[clap(long)]
+    readme: Option<String>,
+    /// Version requirement for the external progenitor-client dependency
+    #[clap(long)]
+    client_version: Option<String>,
+    /// Enable raw_value on the generated serde_json dependency
+    #[clap(long)]
+    serde_json_raw_value: bool,
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -123,7 +162,11 @@ fn main() -> Result<()> {
         GenerationSettings::default()
             .with_interface(args.interface.into())
             .with_tag(args.tags.into())
-            .with_open_string_enums(args.open_string_enums),
+            .with_open_string_enums(args.open_string_enums)
+            .with_non_exhaustive(args.non_exhaustive)
+            .with_redact_sensitive_debug(args.redact_sensitive_debug)
+            .with_require_explicit_nullable(args.require_explicit_nullable)
+            .with_injectable_hooks(args.injectable_hooks),
     );
 
     match builder.generate_tokens(&api) {
@@ -140,9 +183,6 @@ fn main() -> Result<()> {
             println!("-----------------------------------------------------");
             println!();
 
-            let name = &args.name;
-            let version = &args.version;
-
             // Create the top-level crate directory:
             let root = PathBuf::from(&args.output);
             std::fs::create_dir_all(&root)?;
@@ -151,29 +191,7 @@ fn main() -> Result<()> {
             let mut toml = root.clone();
             toml.push("Cargo.toml");
 
-            let mut tomlout = format!(
-                "[package]\n\
-                name = \"{}\"\n\
-                version = \"{}\"\n\
-                edition = \"2024\"\n\
-                license = \"{}\"\n",
-                name, version, &args.license_name,
-            );
-            if let Some(registry_name) = args.registry_name {
-                tomlout.extend(format!("publish = [\"{}\"]\n", registry_name).chars());
-            }
-            tomlout.extend(
-                format!(
-                    "\n\
-                [dependencies]\n\
-                {}\n\
-                \n",
-                    dependencies(builder, args.include_client).join("\n"),
-                )
-                .chars(),
-            );
-
-            save(&toml, tomlout.as_str())?;
+            save(&toml, &manifest(&args, builder))?;
 
             // Create the src/ directory:
             let mut src = root;
@@ -243,7 +261,49 @@ static DEPENDENCIES: Dependencies = Dependencies {
     uuid: "1.0",
 };
 
-pub fn dependencies(builder: Generator, include_client: bool) -> Vec<String> {
+fn manifest(args: &Args, builder: Generator) -> String {
+    use toml_edit::{DocumentMut, Item, Table, value};
+    let mut doc = DocumentMut::new();
+    let mut package = Table::new();
+    package["name"] = value(args.name.as_str());
+    package["version"] = value(args.version.as_str());
+    package["edition"] = value("2024");
+    package["license"] = value(args.license_name.as_str());
+    for (key, field) in [
+        ("rust-version", args.rust_version.as_ref()),
+        ("description", args.description.as_ref()),
+        ("repository", args.repository.as_ref()),
+        ("readme", args.readme.as_ref()),
+    ] {
+        if let Some(text) = field {
+            package[key] = value(text.as_str());
+        }
+    }
+    if !args.keyword.is_empty() {
+        package["keywords"] = value(args.keyword.iter().collect::<toml_edit::Array>());
+    }
+    let registries = args
+        .registry_name
+        .iter()
+        .chain(&args.publish_registry)
+        .collect::<Vec<_>>();
+    if !registries.is_empty() {
+        package["publish"] = value(registries.into_iter().collect::<toml_edit::Array>());
+    }
+    doc["package"] = Item::Table(package);
+    if let Some(name) = &args.lib_name {
+        let mut lib = Table::new();
+        lib["name"] = value(name.as_str());
+        lib["path"] = value("src/lib.rs");
+        doc["lib"] = Item::Table(lib);
+    }
+    format!(
+        "{doc}\n[dependencies]\n{}\n\n",
+        dependencies(builder, args).join("\n")
+    )
+}
+
+fn dependencies(builder: Generator, args: &Args) -> Vec<String> {
     let mut deps = vec![
         format!("bytes = \"{}\"", DEPENDENCIES.bytes),
         format!("futures-core = \"{}\"", DEPENDENCIES.futures),
@@ -259,9 +319,9 @@ pub fn dependencies(builder: Generator, include_client: bool) -> Vec<String> {
     ];
 
     let type_space = builder.get_type_space();
-    let mut needs_serde_json = false;
+    let mut needs_serde_json = args.redact_sensitive_debug;
 
-    if include_client {
+    if args.include_client {
         // code included from progenitor-client needs extra dependencies
         deps.push(format!(
             "percent-encoding = \"{}\"",
@@ -275,8 +335,11 @@ pub fn dependencies(builder: Generator, include_client: bool) -> Vec<String> {
             } else {
                 "*"
             };
-        let client_version_dep = format!("progenitor-client = \"{}\"", crate_version);
-        deps.push(client_version_dep);
+
+        deps.push(format!(
+            "progenitor-client = {}",
+            toml_edit::Value::from(args.client_version.as_deref().unwrap_or(crate_version))
+        ));
     }
 
     if type_space.uses_regress() {
@@ -301,7 +364,12 @@ pub fn dependencies(builder: Generator, include_client: bool) -> Vec<String> {
         deps.push(format!("base64 = \"{}\"", DEPENDENCIES.base64));
         deps.push(format!("rand = \"{}\"", DEPENDENCIES.rand));
     }
-    if type_space.uses_serde_json() || needs_serde_json {
+    if args.serde_json_raw_value {
+        deps.push(format!(
+            r#"serde_json = {{ version = "{}", features = ["raw_value"] }}"#,
+            DEPENDENCIES.serde_json
+        ));
+    } else if type_space.uses_serde_json() || needs_serde_json {
         deps.push(format!("serde_json = \"{}\"", DEPENDENCIES.serde_json));
     }
     deps.sort_unstable();

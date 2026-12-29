@@ -77,6 +77,10 @@ pub struct GenerationSettings {
     convert: Vec<(schemars::schema::SchemaObject, String, Vec<TypeImpl>)>,
     timeout: Option<u64>,
     open_string_enums: bool,
+    non_exhaustive: bool,
+    redact_sensitive_debug: bool,
+    require_explicit_nullable: bool,
+    injectable_hooks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +128,30 @@ impl GenerationSettings {
     /// reject unsupported values at application or request-validation boundaries.
     pub fn with_open_string_enums(&mut self, enabled: bool) -> &mut Self {
         self.open_string_enums = enabled;
+        self
+    }
+
+    /// Mark generated enums and nonempty braced model structs as non-exhaustive.
+    pub fn with_non_exhaustive(&mut self, enabled: bool) -> &mut Self {
+        self.non_exhaustive = enabled;
+        self
+    }
+
+    /// Redact sensitive model Debug output and suppress sensitive response decoder diagnostics.
+    pub fn with_redact_sensitive_debug(&mut self, enabled: bool) -> &mut Self {
+        self.redact_sensitive_debug = enabled;
+        self
+    }
+
+    /// Require explicit nulls for required nullable properties.
+    pub fn with_require_explicit_nullable(&mut self, enabled: bool) -> &mut Self {
+        self.require_explicit_nullable = enabled;
+        self
+    }
+
+    /// Generate per-client request hooks and an injectable request executor.
+    pub fn with_injectable_hooks(&mut self, enabled: bool) -> &mut Self {
+        self.injectable_hooks = enabled;
         self
     }
 
@@ -283,7 +311,10 @@ impl Default for Generator {
 impl Generator {
     /// Create a new generator with default values.
     pub fn new(settings: &GenerationSettings) -> Self {
-        let mut type_settings = TypeSpaceSettings::default();
+        let mut type_settings = TypeSpaceSettings::default()
+            .with_non_exhaustive(settings.non_exhaustive)
+            .with_require_explicit_nullable(settings.require_explicit_nullable)
+            .with_redact_sensitive_debug(settings.redact_sensitive_debug);
         type_settings
             .with_type_mod("types")
             .with_struct_builder(settings.interface == InterfaceStyle::Builder)
@@ -434,6 +465,78 @@ impl Generator {
         // 1.76+, in case the generated file is not at the top level of the
         // crate.
 
+        let injectable = self.settings.injectable_hooks;
+        let client_derive = if injectable {
+            quote! { #[derive(Clone)] }
+        } else {
+            quote! { #[derive(Clone, Debug)] }
+        };
+        let hook_fields = injectable.then(|| {
+            quote! {
+                pub(crate) hooks: Option<::std::sync::Arc<dyn CoreHooks>>,
+                pub(crate) request_executor: Option<::std::sync::Arc<dyn CoreRequestExecutor>>,
+            }
+        });
+        let hook_code = injectable.then(|| quote! {
+            /// Paired callbacks around one generated operation. Never log credentials or bodies.
+            pub trait CoreHooks: Send + Sync + 'static {
+                fn on_request_start(&self, _operation_id: &'static str, _request: &mut reqwest::Request)
+                    -> Option<Box<dyn ::std::any::Any + Send>> { None }
+                fn on_request_end(&self, _operation_id: &'static str, _result: &reqwest::Result<reqwest::Response>,
+                    _duration_ms: u64, _state: Option<Box<dyn ::std::any::Any + Send>>) {}
+            }
+
+            /// Executes final HTTP requests in place of the client's default transport.
+            pub trait CoreRequestExecutor: Send + Sync + 'static {
+                fn execute<'a>(&'a self, request: reqwest::Request, operation: &'a OperationInfo)
+                    -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'a>>;
+            }
+
+            impl ::std::fmt::Debug for Client {
+                fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                    f.debug_struct("Client").field("baseurl", &self.baseurl).field("client", &self.client)
+                        .field("hooks", &self.hooks.as_ref().map(|_| "<core-hooks>"))
+                        .field("request_executor", &self.request_executor.as_ref().map(|_| "<core-request-executor>"))
+                        .finish()
+                }
+            }
+            impl Client {
+                /// Construct a client with an existing transport and optional observability hooks.
+                pub fn new_with_client_and_hooks(baseurl: &str, client: reqwest::Client,
+                    hooks: Option<::std::sync::Arc<dyn CoreHooks>>, #inner_parameter) -> Self {
+                    Self::new_with_client_hooks_and_executor(baseurl, client, hooks, None, #inner_value)
+                }
+                /// Construct a client with optional hooks and request executor.
+                pub fn new_with_client_hooks_and_executor(baseurl: &str, client: reqwest::Client,
+                    hooks: Option<::std::sync::Arc<dyn CoreHooks>>,
+                    request_executor: Option<::std::sync::Arc<dyn CoreRequestExecutor>>, #inner_parameter) -> Self {
+                    Self { baseurl: baseurl.to_string(), client, hooks, request_executor, #inner_value }
+                }
+                /// Return the configured hooks, if any.
+                pub fn hooks(&self) -> Option<&::std::sync::Arc<dyn CoreHooks>> { self.hooks.as_ref() }
+                async fn execute_request(&self, mut request: reqwest::Request, info: &OperationInfo) -> reqwest::Result<reqwest::Response> {
+                    let state = self.hooks.as_ref().and_then(|h| h.on_request_start(info.operation_id, &mut request));
+                    let start = ::std::time::Instant::now();
+                    let result = if let Some(executor) = &self.request_executor {
+                        executor.execute(request, info).await
+                    } else { self.client.execute(request).await };
+                    if let Some(hooks) = &self.hooks {
+                        hooks.on_request_end(info.operation_id, &result, start.elapsed().as_millis() as u64, state);
+                    }
+                    result
+                }
+            }
+            impl ClientHooks<#inner_type> for Client {
+                async fn exec(&self, request: reqwest::Request, info: &OperationInfo) -> reqwest::Result<reqwest::Response> {
+                    self.execute_request(request, info).await
+                }
+            }
+        });
+        let construct = if injectable {
+            quote! { Self::new_with_client_hooks_and_executor(baseurl, client, None, None, #inner_value) }
+        } else {
+            quote! { Self { baseurl: baseurl.to_string(), client, #inner_value } }
+        };
         let file = quote! {
             // Re-export types that are used by the public interface of Client.
             #[allow(unused_imports)]
@@ -457,12 +560,14 @@ impl Generator {
                 #types
             }
 
-            #[derive(Clone, Debug)]
+            #hook_code
+            #client_derive
             #[doc = #client_docstring]
             pub struct Client {
                 pub(crate) baseurl: String,
                 pub(crate) client: reqwest::Client,
                 #inner_property
+                #hook_fields
             }
 
             impl Client {
@@ -501,11 +606,7 @@ impl Generator {
                     client: reqwest::Client,
                     #inner_parameter
                 ) -> Self {
-                    Self {
-                        baseurl: baseurl.to_string(),
-                        client,
-                        #inner_value
-                    }
+                    #construct
                 }
             }
 
