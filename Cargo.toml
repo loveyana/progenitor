@@ -64,9 +64,9 @@ uuid = { version = "1.23.1", features = ["serde", "v4"] }
 
 [patch.crates-io]
 #typify = { path = "../typify/typify" }
-typify = { git = "https://github.com/loveyana/typify.git", rev = "ece1ee738867fee1de73262eb632cbb13ac313dd" }
-typify-impl = { git = "https://github.com/loveyana/typify.git", rev = "ece1ee738867fee1de73262eb632cbb13ac313dd" }
-typify-macro = { git = "https://github.com/loveyana/typify.git", rev = "ece1ee738867fee1de73262eb632cbb13ac313dd" }
+typify = { git = "https://github.com/loveyana/typify.git", rev = "c7d6de367124a8fc65d932f1cfdbf149c606d04e" }
+typify-impl = { git = "https://github.com/loveyana/typify.git", rev = "c7d6de367124a8fc65d932f1cfdbf149c606d04e" }
+typify-macro = { git = "https://github.com/loveyana/typify.git", rev = "c7d6de367124a8fc65d932f1cfdbf149c606d04e" }
 
 #[patch.crates-io]
 #serde_tokenstream = { path = "../serde_tokenstream" }
